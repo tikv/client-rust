@@ -44,33 +44,47 @@ pub(crate) fn format_key_for_log(key: &[u8]) -> String {
     format!("len={}, prefix={}", key.len(), HexRepr(&key[..prefix_len]))
 }
 
-/// Refuse to resolve SHARED locks — loudly, before any of them can be mis-handled.
+/// Whether a lock of this type was taken by a pessimistic lock request, in
+/// exclusive (`PessimisticLock`) or shared (`SharedPessimisticLock`) mode.
+pub(crate) fn is_pessimistic_lock_type(lock_type: i32) -> bool {
+    lock_type == kvrpcpb::Op::PessimisticLock as i32
+        || lock_type == kvrpcpb::Op::SharedPessimisticLock as i32
+}
+
+fn is_shared_lock_wrapper(l: &kvrpcpb::LockInfo) -> bool {
+    !l.shared_lock_infos.is_empty() || l.lock_type == kvrpcpb::Op::SharedLock as i32
+}
+
+/// Replaces every shared-lock wrapper by the locks of the transactions that
+/// hold it, so that each of them is resolved like any other lock.
 ///
-/// The contract (`kvrpcpb.LockInfo.shared_lock_infos`) is explicit: a shared lock's
-/// real holders live ONLY in `shared_lock_infos` — "DO NOT read from the wrapper
-/// LockInfo", whose own `key`/`lock_version` are unset. This client does not implement
-/// shared-lock resolution yet, and every partial handling is worse than none:
-/// resolving the wrapper checks transaction 0; filtering on wrapper fields silently
-/// drops the members; and the pessimistic-lock special cases in this resolver do not
-/// know `SharedPessimisticLock`. Until support lands, an explicit error is the only
-/// answer that cannot roll back a live transaction or skip a dead one.
-///
-/// Servers that predate shared locks never produce them, so this is a no-op there.
-pub(crate) fn reject_shared_locks(locks: &[kvrpcpb::LockInfo]) -> Result<()> {
-    let shared = |l: &kvrpcpb::LockInfo| {
-        !l.shared_lock_infos.is_empty()
-            || l.lock_type == kvrpcpb::Op::SharedLock as i32
-            || l.lock_type == kvrpcpb::Op::SharedPessimisticLock as i32
-    };
-    if locks.iter().any(shared) {
-        return Err(Error::StringError(
-            "shared locks (SharedLock/SharedPessimisticLock) are not supported by this \
-             client yet; refusing to resolve them — resolving the wrapper would target \
-             the wrong transaction"
-                .to_owned(),
-        ));
+/// The contract (`kvrpcpb.LockInfo.shared_lock_infos`) is explicit: a shared
+/// lock's holders live ONLY in `shared_lock_infos`, and the wrapper's own
+/// fields (`lock_version`, `primary_lock`, `use_async_commit`, ...) must not
+/// be read. Each member is an ordinary pessimistic (`SharedPessimisticLock`)
+/// or prewrite lock of one transaction, as in client-go (`txnlock.NewLock`
+/// over `GetSharedLockInfos()`). Locks that are not shared pass through
+/// unchanged; servers that predate shared locks never produce wrappers.
+pub(crate) fn expand_shared_locks(locks: Vec<kvrpcpb::LockInfo>) -> Result<Vec<kvrpcpb::LockInfo>> {
+    if !locks.iter().any(is_shared_lock_wrapper) {
+        return Ok(locks);
     }
-    Ok(())
+    let mut out = Vec::with_capacity(locks.len());
+    for lock in locks {
+        if !is_shared_lock_wrapper(&lock) {
+            out.push(lock);
+            continue;
+        }
+        for member in lock.shared_lock_infos {
+            if is_shared_lock_wrapper(&member) {
+                return Err(Error::StringError(
+                    "a shared lock wrapper nested in another one is not valid".to_owned(),
+                ));
+            }
+            out.push(member);
+        }
+    }
+    Ok(out)
 }
 
 /// _Resolves_ the given locks. Returns locks still live. When there is no live locks, all the given locks are resolved.
@@ -90,7 +104,7 @@ pub async fn resolve_locks(
     keyspace: Keyspace,
 ) -> Result<Vec<kvrpcpb::LockInfo> /* live_locks */> {
     debug!("resolving locks");
-    reject_shared_locks(&locks)?;
+    let locks = expand_shared_locks(locks)?;
     let ts = pd_client.clone().get_timestamp().await?;
     let caller_start_ts = timestamp.version();
     let current_ts = ts.version();
@@ -401,7 +415,7 @@ impl LockResolver {
             Ok(status) => status,
             Err(Error::KeyError(key_err))
                 if key_err.primary_mismatch.is_some()
-                    && lock.lock_type == kvrpcpb::Op::PessimisticLock as i32 =>
+                    && is_pessimistic_lock_type(lock.lock_type) =>
             {
                 // The encountered pessimistic lock points at a stale primary: the transaction
                 // changed its primary after writing this lock (pingcap/tidb#42937). Roll back
@@ -420,7 +434,7 @@ impl LockResolver {
                 primary_lock
             }
             TransactionStatusKind::Locked(..) => return Ok(LockAction::from_status(&status)),
-            _ if lock.lock_type == kvrpcpb::Op::PessimisticLock as i32 => {
+            _ if is_pessimistic_lock_type(lock.lock_type) => {
                 // The primary named by this pessimistic lock is gone, but that does not settle
                 // the transaction's fate: when resolving a pessimistic lock TiKV deliberately
                 // writes no rollback record (`LockNotExistDoNothing`,
@@ -491,9 +505,9 @@ impl LockResolver {
         pd_client: Arc<impl PdClient>, // TODO: make pd_client a member of LockResolver
         keyspace: Keyspace,
     ) -> Result<()> {
-        // Defense in depth: CleanupLocks::execute refuses these before its filters,
+        // Defense in depth: CleanupLocks::execute expands these before its filters,
         // but this entry point is public within the crate.
-        reject_shared_locks(&locks)?;
+        let locks = expand_shared_locks(locks)?;
         if locks.is_empty() {
             return Ok(());
         }
@@ -521,7 +535,7 @@ impl LockResolver {
                     u64::MAX,
                     true,
                     false,
-                    l.lock_type == kvrpcpb::Op::PessimisticLock as i32,
+                    is_pessimistic_lock_type(l.lock_type),
                     l.is_txn_file,
                 )
                 .await?;
@@ -557,7 +571,7 @@ impl LockResolver {
                             u64::MAX,
                             true,
                             true,
-                            l.lock_type == kvrpcpb::Op::PessimisticLock as i32,
+                            is_pessimistic_lock_type(l.lock_type),
                             l.is_txn_file,
                         )
                         .await?;
@@ -758,7 +772,7 @@ impl LockResolver {
                     current_ts,
                     rollback_if_not_exist,
                     force_sync_commit,
-                    lock.lock_type == kvrpcpb::Op::PessimisticLock as i32,
+                    is_pessimistic_lock_type(lock.lock_type),
                     lock.is_txn_file,
                 )
                 .await
@@ -773,7 +787,7 @@ impl LockResolver {
                         );
                         rollback_if_not_exist = true;
                         continue;
-                    } else if lock.lock_type == kvrpcpb::Op::PessimisticLock as i32 {
+                    } else if is_pessimistic_lock_type(lock.lock_type) {
                         let status = TransactionStatus {
                             kind: TransactionStatusKind::Locked(lock.lock_ttl, lock.clone()),
                             action: kvrpcpb::Action::NoAction,
@@ -897,32 +911,62 @@ mod tests {
     }
 
     #[test]
-    fn shared_locks_are_refused_never_misresolved() {
+    fn shared_lock_wrappers_are_expanded_into_their_holders() {
         let plain = kvrpcpb::LockInfo {
             key: b"k1".to_vec(),
             lock_version: 7,
             ..Default::default()
         };
-        assert!(reject_shared_locks(std::slice::from_ref(&plain)).is_ok());
+        let out = expand_shared_locks(vec![plain.clone()]).unwrap();
+        assert_eq!(out, vec![plain.clone()]);
 
-        // A wrapper: key/lock_version deliberately unset per the contract — resolving
-        // it would check transaction 0. Must be refused, not resolved or filtered.
+        // A wrapper: its own key/lock_version are deliberately unset per the
+        // contract; only the members name the transactions to resolve.
+        let member = |version: u64, lock_type: kvrpcpb::Op| kvrpcpb::LockInfo {
+            key: b"k2".to_vec(),
+            primary_lock: format!("p{version}").into_bytes(),
+            lock_version: version,
+            lock_type: lock_type as i32,
+            ..Default::default()
+        };
         let wrapper = kvrpcpb::LockInfo {
+            key: b"k2".to_vec(),
+            lock_type: kvrpcpb::Op::SharedLock as i32,
+            shared_lock_infos: vec![
+                member(8, kvrpcpb::Op::SharedPessimisticLock),
+                member(9, kvrpcpb::Op::Lock),
+            ],
+            ..Default::default()
+        };
+        let out = expand_shared_locks(vec![plain.clone(), wrapper]).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                plain,
+                member(8, kvrpcpb::Op::SharedPessimisticLock),
+                member(9, kvrpcpb::Op::Lock),
+            ]
+        );
+        assert!(is_pessimistic_lock_type(out[1].lock_type));
+        assert!(!is_pessimistic_lock_type(out[2].lock_type));
+
+        // A wrapper with no members has nothing to resolve.
+        let empty = kvrpcpb::LockInfo {
+            lock_type: kvrpcpb::Op::SharedLock as i32,
+            ..Default::default()
+        };
+        assert!(expand_shared_locks(vec![empty]).unwrap().is_empty());
+
+        // Wrappers never nest.
+        let nested = kvrpcpb::LockInfo {
+            lock_type: kvrpcpb::Op::SharedLock as i32,
             shared_lock_infos: vec![kvrpcpb::LockInfo {
-                key: b"k2".to_vec(),
-                lock_version: 8,
+                lock_type: kvrpcpb::Op::SharedLock as i32,
                 ..Default::default()
             }],
             ..Default::default()
         };
-        assert!(reject_shared_locks(&[plain.clone(), wrapper]).is_err());
-
-        // Also refused when only the op marks it shared (empty member list).
-        let by_op = kvrpcpb::LockInfo {
-            lock_type: kvrpcpb::Op::SharedPessimisticLock as i32,
-            ..Default::default()
-        };
-        assert!(reject_shared_locks(&[by_op]).is_err());
+        assert!(expand_shared_locks(vec![nested]).is_err());
     }
 
     #[rstest::rstest]
@@ -1034,6 +1078,69 @@ mod tests {
         assert!(live_locks.is_empty());
         assert_eq!(check_txn_status_count.load(Ordering::SeqCst), 1);
         assert_eq!(resolve_lock_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_resolve_locks_resolves_each_holder_of_a_shared_lock() {
+        let checked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resolved = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let checked_captured = checked.clone();
+        let resolved_captured = resolved.clone();
+        let client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if let Some(req) = req.downcast_ref::<kvrpcpb::CheckTxnStatusRequest>() {
+                    checked_captured.lock().unwrap().push((
+                        req.lock_ts,
+                        req.primary_key.clone(),
+                        req.resolving_pessimistic_lock,
+                    ));
+                    let resp = kvrpcpb::CheckTxnStatusResponse {
+                        commit_version: req.lock_ts + 1,
+                        action: kvrpcpb::Action::NoAction as i32,
+                        ..Default::default()
+                    };
+                    return Ok(Box::new(resp) as Box<dyn Any>);
+                }
+                if let Some(req) = req.downcast_ref::<kvrpcpb::ResolveLockRequest>() {
+                    resolved_captured.lock().unwrap().push(req.start_version);
+                    return Ok(Box::<kvrpcpb::ResolveLockResponse>::default() as Box<dyn Any>);
+                }
+                panic!("unexpected request type: {:?}", req.type_id());
+            },
+        )));
+
+        // A key held by two transactions: the wrapper's own version and primary are unset.
+        let member = |version: u64| kvrpcpb::LockInfo {
+            key: vec![1],
+            primary_lock: vec![version as u8],
+            lock_version: version,
+            lock_ttl: 100,
+            lock_type: kvrpcpb::Op::Lock as i32,
+            ..Default::default()
+        };
+        let wrapper = kvrpcpb::LockInfo {
+            key: vec![1],
+            lock_type: kvrpcpb::Op::SharedLock as i32,
+            shared_lock_infos: vec![member(5), member(6)],
+            ..Default::default()
+        };
+
+        let live_locks = resolve_locks(
+            vec![wrapper],
+            Timestamp::default(),
+            client,
+            Keyspace::Disable,
+        )
+        .await
+        .unwrap();
+
+        assert!(live_locks.is_empty());
+        assert_eq!(
+            *checked.lock().unwrap(),
+            vec![(5, vec![5], false), (6, vec![6], false)]
+        );
+        assert_eq!(*resolved.lock().unwrap(), vec![5, 6]);
     }
 
     #[rstest::rstest]

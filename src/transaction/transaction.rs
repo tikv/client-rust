@@ -348,6 +348,100 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
     }
 
+    /// Create a `get for share` request: like [`get_for_update`](Transaction::get_for_update),
+    /// but locks the key in **shared** mode.
+    ///
+    /// Several transactions can hold a shared lock on the same key at once; a transaction that
+    /// wants to lock the key exclusively or write it waits until they finish. This is what a
+    /// foreign key check needs: the referenced row must not be deleted or have its key changed
+    /// while the referencing row is written, but other transactions referencing the same row
+    /// need not wait for each other.
+    ///
+    /// Shared locks need a TiKV version that supports them (tikv/tikv#19087) and are only
+    /// available in pessimistic transactions. Restrictions, as in client-go:
+    ///
+    /// - A shared lock cannot be the primary lock of a transaction, so the transaction must
+    ///   first lock a key exclusively or write one; otherwise this returns
+    ///   [`Error::SharedLockWithoutPrimary`].
+    /// - A key locked in shared mode cannot later be locked exclusively or written by the same
+    ///   transaction ([`Error::SharedLockUpgrade`]).
+    /// - A transaction holding shared locks commits with plain 2PC: async commit and 1PC are
+    ///   turned off for it.
+    ///
+    /// A key the transaction already holds exclusively (locked or written) stays exclusive.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use tikv_client::{Value, Config, TransactionClient};
+    /// # use futures::prelude::*;
+    /// # futures::executor::block_on(async {
+    /// # let client = TransactionClient::new(vec!["192.168.0.100", "192.168.0.101"]).await.unwrap();
+    /// let mut txn = client.begin_pessimistic().await.unwrap();
+    /// txn.put("child".to_owned(), "parent-1".to_owned()).await.unwrap();
+    /// // The parent row now cannot be deleted until this transaction ends, but other
+    /// // transactions may lock it in shared mode too.
+    /// let parent: Option<Value> = txn.get_for_share("parent-1".to_owned()).await.unwrap();
+    /// txn.commit().await.unwrap();
+    /// # });
+    /// ```
+    pub async fn get_for_share(&mut self, key: impl Into<Key>) -> Result<Option<Value>> {
+        debug!("invoking transactional get_for_share request");
+        let mut pairs = self.batch_get_for_share(iter::once(key.into())).await?;
+        debug_assert!(pairs.len() <= 1);
+        Ok(pairs.pop().map(|pair| pair.1))
+    }
+
+    /// Create a `batch_get for share` request: like
+    /// [`batch_get_for_update`](Transaction::batch_get_for_update), but locks the keys in
+    /// **shared** mode. See [`get_for_share`](Transaction::get_for_share) for the semantics and
+    /// restrictions of shared locks.
+    ///
+    /// Only pessimistic transactions support shared locks; others return
+    /// [`Error::InvalidTransactionType`].
+    pub async fn batch_get_for_share(
+        &mut self,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+    ) -> Result<Vec<KvPair>> {
+        debug!("invoking transactional batch_get_for_share request");
+        self.check_allow_operation().await?;
+        if !self.is_pessimistic() {
+            return Err(Error::InvalidTransactionType);
+        }
+        let keyspace = self.keyspace;
+        let keys = keys
+            .into_iter()
+            .map(move |k| k.into().encode_keyspace(keyspace, KeyMode::Txn));
+        let pairs = self
+            .pessimistic_lock_shared(keys, true)
+            .await?
+            .truncate_keyspace(keyspace);
+        Ok(pairs)
+    }
+
+    /// Lock the given keys in **shared** mode without reading them. See
+    /// [`get_for_share`](Transaction::get_for_share) for the semantics and restrictions of
+    /// shared locks.
+    ///
+    /// Only pessimistic transactions support shared locks; others return
+    /// [`Error::InvalidTransactionType`].
+    pub async fn lock_keys_shared(
+        &mut self,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+    ) -> Result<()> {
+        debug!("invoking transactional lock_keys_shared request");
+        self.check_allow_operation().await?;
+        if !self.is_pessimistic() {
+            return Err(Error::InvalidTransactionType);
+        }
+        let keyspace = self.keyspace;
+        let keys = keys
+            .into_iter()
+            .map(move |k| k.into().encode_keyspace(keyspace, KeyMode::Txn));
+        self.pessimistic_lock_shared(keys, false).await?;
+        Ok(())
+    }
+
     /// Create a new 'scan' request.
     ///
     /// Once resolved this request will result in a `Vec` of all key-value pairs that lie in the
@@ -678,6 +772,23 @@ impl<PdC: PdClient> Transaction<PdC> {
             return Ok(None);
         }
 
+        let mut options = self.options.clone();
+        if self.buffer.has_shared_locks() {
+            // As in client-go: the primary lock must be an exclusive one, and a transaction
+            // holding shared locks commits with plain 2PC.
+            let primary_is_exclusive = primary_key.as_ref().is_some_and(|primary| {
+                mutations.iter().any(|m| {
+                    m.key == <Vec<u8>>::from(primary.clone())
+                        && m.op != kvrpcpb::Op::SharedLock as i32
+                })
+            });
+            if !primary_is_exclusive {
+                return Err(Error::SharedLockWithoutPrimary);
+            }
+            options.async_commit = false;
+            options.try_one_pc = false;
+        }
+
         self.start_auto_heartbeat().await;
 
         let res = Committer::new(
@@ -685,7 +796,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             mutations,
             self.timestamp.clone(),
             self.rpc.clone(),
-            self.options.clone(),
+            options,
             self.keyspace,
             self.buffer.get_write_size() as u64,
             self.start_instant,
@@ -861,20 +972,63 @@ impl<PdC: PdClient> Transaction<PdC> {
         keys: impl IntoIterator<Item = impl PessimisticLock>,
         need_value: bool,
     ) -> Result<Vec<KvPair>> {
+        let keys: Vec<_> = keys.into_iter().collect();
+        if keys
+            .iter()
+            .any(|k| self.buffer.is_locked_shared(&k.clone().key()))
+        {
+            return Err(Error::SharedLockUpgrade);
+        }
+        self.pessimistic_lock_in_mode(keys, need_value, false).await
+    }
+
+    /// Pessimistically locks `keys` in shared mode. Keys the transaction holds exclusively
+    /// already are locked again in exclusive mode, so that they stay exclusive.
+    async fn pessimistic_lock_shared(
+        &mut self,
+        keys: impl IntoIterator<Item = Key>,
+        need_value: bool,
+    ) -> Result<Vec<KvPair>> {
+        let keys: Vec<Key> = keys.into_iter().collect();
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+        if self.buffer.get_primary_key().is_none() {
+            return Err(Error::SharedLockWithoutPrimary);
+        }
+        let (exclusive, shared): (Vec<Key>, Vec<Key>) = keys
+            .into_iter()
+            .partition(|k| self.buffer.is_locked_exclusive(k));
+        let mut pairs = self
+            .pessimistic_lock_in_mode(exclusive, need_value, false)
+            .await?;
+        pairs.extend(
+            self.pessimistic_lock_in_mode(shared, need_value, true)
+                .await?,
+        );
+        Ok(pairs)
+    }
+
+    async fn pessimistic_lock_in_mode(
+        &mut self,
+        keys: Vec<impl PessimisticLock>,
+        need_value: bool,
+        shared: bool,
+    ) -> Result<Vec<KvPair>> {
         assert!(
             matches!(self.options.kind, TransactionKind::Pessimistic(_)),
             "`pessimistic_lock` is only valid to use with pessimistic transactions"
         );
 
-        let keys: Vec<_> = keys.into_iter().collect();
         if keys.is_empty() {
             return Ok(vec![]);
         }
         debug!(
-            "acquiring pessimistic lock, start_ts: {}, keys: {}, need_value: {}",
+            "acquiring pessimistic lock, start_ts: {}, keys: {}, need_value: {}, shared: {}",
             self.timestamp.version(),
             keys.len(),
             need_value,
+            shared,
         );
 
         let first_key = keys[0].clone().key();
@@ -886,7 +1040,12 @@ impl<PdC: PdClient> Transaction<PdC> {
             .unwrap_or_else(|| first_key.clone());
         let for_update_ts = self.rpc.clone().get_timestamp().await?;
         self.options.push_for_update_ts(for_update_ts.clone());
-        let request = new_pessimistic_lock_request(
+        let new_request = if shared {
+            new_shared_pessimistic_lock_request
+        } else {
+            new_pessimistic_lock_request
+        };
+        let request = new_request(
             keys.clone().into_iter(),
             primary_lock,
             self.timestamp.clone(),
@@ -926,14 +1085,21 @@ impl<PdC: PdClient> Transaction<PdC> {
                 _ => Err(err),
             }
         } else {
-            // primary key will be set here if needed
-            self.buffer.primary_key_or(&first_key);
+            if shared {
+                // A shared lock is never the primary lock; the caller checked that
+                // the transaction has a primary key already.
+                for key in keys {
+                    self.buffer.lock_shared(key.key());
+                }
+            } else {
+                // primary key will be set here if needed
+                self.buffer.primary_key_or(&first_key);
+                for key in keys {
+                    self.buffer.lock(key.key());
+                }
+            }
 
             self.start_auto_heartbeat().await;
-
-            for key in keys {
-                self.buffer.lock(key.key());
-            }
 
             pairs
         }
@@ -1965,5 +2131,142 @@ mod tests {
                 ..Default::default()
             })
         )));
+    }
+
+    /// The requests a mock client received, in order.
+    type SentRequests = Arc<Mutex<Vec<Box<dyn Any + Send>>>>;
+
+    /// Records the requests a transaction sends, answering each with an empty success.
+    fn recording_pd_client() -> (Arc<MockPdClient>, SentRequests) {
+        let sent: SentRequests = Arc::new(Mutex::new(Vec::new()));
+        let sent_cloned = sent.clone();
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if let Some(r) = req.downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
+                    sent_cloned.lock().unwrap().push(Box::new(r.clone()));
+                    Ok(Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>)
+                } else if let Some(r) = req.downcast_ref::<kvrpcpb::PrewriteRequest>() {
+                    sent_cloned.lock().unwrap().push(Box::new(r.clone()));
+                    Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>)
+                } else if let Some(r) = req.downcast_ref::<kvrpcpb::CommitRequest>() {
+                    sent_cloned.lock().unwrap().push(Box::new(r.clone()));
+                    Ok(Box::<kvrpcpb::CommitResponse>::default() as Box<dyn Any>)
+                } else if req.downcast_ref::<kvrpcpb::TxnHeartBeatRequest>().is_some() {
+                    Ok(Box::<kvrpcpb::TxnHeartBeatResponse>::default() as Box<dyn Any>)
+                } else {
+                    Ok(Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>)
+                }
+            },
+        )));
+        (pd_client, sent)
+    }
+
+    fn sent_of<T: Clone + 'static>(sent: &Mutex<Vec<Box<dyn Any + Send>>>) -> Vec<T> {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.downcast_ref::<T>().cloned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn shared_locks_are_acquired_and_prewritten_in_shared_mode() {
+        let (pd_client, sent) = recording_pd_client();
+        let mut txn = Transaction::new(
+            Timestamp::from_version(10),
+            pd_client,
+            TransactionOptions::new_pessimistic()
+                .use_async_commit()
+                .try_one_pc()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat),
+            Keyspace::Disable,
+        );
+
+        // A shared lock cannot be the primary lock.
+        assert!(matches!(
+            txn.lock_keys_shared(vec![b"parent".to_vec()]).await,
+            Err(crate::Error::SharedLockWithoutPrimary)
+        ));
+        assert!(sent_of::<kvrpcpb::PessimisticLockRequest>(&sent).is_empty());
+
+        txn.put(b"child".to_vec(), b"v".to_vec()).await.unwrap();
+        txn.lock_keys_shared(vec![b"parent".to_vec(), b"child".to_vec()])
+            .await
+            .unwrap();
+        let locks = sent_of::<kvrpcpb::PessimisticLockRequest>(&sent);
+        let ops: Vec<(Vec<u8>, i32)> = locks
+            .iter()
+            .flat_map(|r| r.mutations.iter().map(|m| (m.key.clone(), m.op)))
+            .collect();
+        assert_eq!(
+            ops,
+            vec![
+                (b"child".to_vec(), kvrpcpb::Op::PessimisticLock as i32),
+                // `child` is written already, so it stays exclusive.
+                (b"child".to_vec(), kvrpcpb::Op::PessimisticLock as i32),
+                (
+                    b"parent".to_vec(),
+                    kvrpcpb::Op::SharedPessimisticLock as i32
+                ),
+            ]
+        );
+        assert!(locks.iter().all(|r| r.primary_lock == b"child".to_vec()));
+
+        // No upgrade of a shared lock, by locking or by writing.
+        assert!(matches!(
+            txn.lock_keys(vec![b"parent".to_vec()]).await,
+            Err(crate::Error::SharedLockUpgrade)
+        ));
+        assert!(matches!(
+            txn.put(b"parent".to_vec(), b"x".to_vec()).await,
+            Err(crate::Error::SharedLockUpgrade)
+        ));
+
+        txn.commit().await.unwrap();
+        let prewrites = sent_of::<kvrpcpb::PrewriteRequest>(&sent);
+        assert_eq!(prewrites.len(), 1);
+        let prewrite = &prewrites[0];
+        assert_eq!(prewrite.primary_lock, b"child".to_vec());
+        // Async commit and 1PC are off for a transaction holding shared locks.
+        assert!(!prewrite.use_async_commit);
+        assert!(!prewrite.try_one_pc);
+        let ops: Vec<(Vec<u8>, i32)> = prewrite
+            .mutations
+            .iter()
+            .map(|m| (m.key.clone(), m.op))
+            .collect();
+        assert_eq!(
+            ops,
+            vec![
+                (b"child".to_vec(), kvrpcpb::Op::Put as i32),
+                (b"parent".to_vec(), kvrpcpb::Op::SharedLock as i32),
+            ]
+        );
+        // The shared key is committed with the others.
+        let committed: Vec<Vec<u8>> = sent_of::<kvrpcpb::CommitRequest>(&sent)
+            .into_iter()
+            .flat_map(|r| r.keys)
+            .collect();
+        assert!(committed.contains(&b"child".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn shared_locks_need_a_pessimistic_transaction() {
+        let (pd_client, _sent) = recording_pd_client();
+        let mut txn = Transaction::new(
+            Timestamp::from_version(10),
+            pd_client,
+            TransactionOptions::new_optimistic(),
+            Keyspace::Disable,
+        );
+        assert!(matches!(
+            txn.lock_keys_shared(vec![b"k".to_vec()]).await,
+            Err(crate::Error::InvalidTransactionType)
+        ));
+        assert!(matches!(
+            txn.get_for_share(b"k".to_vec()).await,
+            Err(crate::Error::InvalidTransactionType)
+        ));
+        txn.rollback().await.unwrap();
     }
 }

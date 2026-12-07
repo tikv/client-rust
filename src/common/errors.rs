@@ -47,6 +47,16 @@ pub enum Error {
     /// An operation requires a primary key, but the transaction was empty.
     #[error("transaction has no primary key")]
     NoPrimaryKey,
+    /// A shared lock was requested before the transaction chose its primary
+    /// key. TiKV does not allow a shared lock to be the primary lock, so the
+    /// transaction must first lock a key exclusively or write one.
+    #[error("a shared lock cannot be the primary lock: lock or write a key exclusively first")]
+    SharedLockWithoutPrimary,
+    /// An exclusive lock or a write was requested on a key that the
+    /// transaction holds in shared mode. Upgrading a shared lock is not
+    /// supported.
+    #[error("upgrading a shared lock to an exclusive lock is not supported")]
+    SharedLockUpgrade,
     /// For raw client, operation is not supported in atomic/non-atomic mode.
     #[error(
         "The operation is not supported in current mode, please consider using RawClient with or without atomic mode"

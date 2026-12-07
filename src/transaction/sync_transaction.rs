@@ -49,6 +49,30 @@ impl SyncTransaction {
         safe_block_on(&self.runtime, self.inner.batch_get_for_update(keys))
     }
 
+    /// Get the value associated with the given key, and lock the key in shared mode.
+    /// See [`Transaction::get_for_share`](crate::Transaction::get_for_share).
+    pub fn get_for_share(&mut self, key: impl Into<Key>) -> Result<Option<Value>> {
+        safe_block_on(&self.runtime, self.inner.get_for_share(key))
+    }
+
+    /// Get the values associated with the given keys, and lock the keys in shared mode.
+    /// See [`Transaction::get_for_share`](crate::Transaction::get_for_share).
+    pub fn batch_get_for_share(
+        &mut self,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+    ) -> Result<Vec<KvPair>> {
+        safe_block_on(&self.runtime, self.inner.batch_get_for_share(keys))
+    }
+
+    /// Lock the given keys in shared mode without reading them.
+    /// See [`Transaction::get_for_share`](crate::Transaction::get_for_share).
+    pub fn lock_keys_shared(
+        &mut self,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+    ) -> Result<()> {
+        safe_block_on(&self.runtime, self.inner.lock_keys_shared(keys))
+    }
+
     /// Scan a range and return the key-value pairs.
     pub fn scan(
         &mut self,
