@@ -596,6 +596,9 @@ impl<PdC: PdClient> Transaction<PdC> {
         debug!("invoking transactional insert request");
         self.check_allow_operation().await?;
         let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
+        if self.buffer.is_locked_shared(&key) {
+            return Err(Error::SharedLockUpgrade);
+        }
         if self.buffer.get(&key).is_some() {
             return Err(Error::DuplicateKeyInsertion);
         }
@@ -993,12 +996,23 @@ impl<PdC: PdClient> Transaction<PdC> {
         if keys.is_empty() {
             return Ok(vec![]);
         }
-        if self.buffer.get_primary_key().is_none() {
+        // The primary lock must still be held: a failed re-lock of the primary can have
+        // rolled it back while `primary_key` stays set.
+        let has_exclusive_primary = self
+            .buffer
+            .get_primary_key()
+            .is_some_and(|primary| self.buffer.is_locked_exclusive(&primary));
+        if !has_exclusive_primary {
             return Err(Error::SharedLockWithoutPrimary);
         }
-        let (exclusive, shared): (Vec<Key>, Vec<Key>) = keys
+        let (exclusive, rest): (Vec<Key>, Vec<Key>) = keys
             .into_iter()
             .partition(|k| self.buffer.is_locked_exclusive(k));
+        // Keys this transaction holds in shared mode already are not locked again: TiKV
+        // does not return the value when a transaction re-acquires its own shared lock.
+        let (held, shared): (Vec<Key>, Vec<Key>) = rest
+            .into_iter()
+            .partition(|k| self.buffer.is_locked_shared(k));
         let mut pairs = self
             .pessimistic_lock_in_mode(exclusive, need_value, false)
             .await?;
@@ -1006,7 +1020,29 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.pessimistic_lock_in_mode(shared, need_value, true)
                 .await?,
         );
+        if need_value && !held.is_empty() {
+            pairs.extend(self.read_shared_held(held).await?);
+        }
         Ok(pairs)
+    }
+
+    /// Reads the latest committed values of keys that this transaction holds in shared mode.
+    /// No other transaction can commit a write to them while the shared locks are held, and
+    /// reads ignore shared locks, so a read at a fresh timestamp returns what locking them
+    /// returned.
+    async fn read_shared_held(&mut self, keys: Vec<Key>) -> Result<Vec<KvPair>> {
+        let read_ts = self.rpc.clone().get_timestamp().await?;
+        let request = new_batch_get_request(keys.into_iter(), read_ts.clone());
+        let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
+            .resolve_lock(
+                read_ts,
+                self.options.retry_options.lock_backoff.clone(),
+                self.keyspace,
+            )
+            .retry_multi_region(self.options.retry_options.region_backoff.clone())
+            .merge(Collect)
+            .plan();
+        plan.execute().await
     }
 
     async fn pessimistic_lock_in_mode(
@@ -2151,6 +2187,21 @@ mod tests {
                 } else if let Some(r) = req.downcast_ref::<kvrpcpb::CommitRequest>() {
                     sent_cloned.lock().unwrap().push(Box::new(r.clone()));
                     Ok(Box::<kvrpcpb::CommitResponse>::default() as Box<dyn Any>)
+                } else if let Some(r) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                    sent_cloned.lock().unwrap().push(Box::new(r.clone()));
+                    let pairs = r
+                        .keys
+                        .iter()
+                        .map(|k| kvrpcpb::KvPair {
+                            key: k.clone(),
+                            value: b"latest".to_vec(),
+                            ..Default::default()
+                        })
+                        .collect();
+                    Ok(Box::new(kvrpcpb::BatchGetResponse {
+                        pairs,
+                        ..Default::default()
+                    }) as Box<dyn Any>)
                 } else if req.downcast_ref::<kvrpcpb::TxnHeartBeatRequest>().is_some() {
                     Ok(Box::<kvrpcpb::TxnHeartBeatResponse>::default() as Box<dyn Any>)
                 } else {
@@ -2248,6 +2299,73 @@ mod tests {
             .flat_map(|r| r.keys)
             .collect();
         assert!(committed.contains(&b"child".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn shared_keys_held_already_are_read_not_locked_again() {
+        let (pd_client, sent) = recording_pd_client();
+        let mut txn = Transaction::new(
+            Timestamp::from_version(10),
+            pd_client,
+            TransactionOptions::new_pessimistic().heartbeat_option(HeartbeatOption::NoHeartbeat),
+            Keyspace::Disable,
+        );
+        txn.put(b"child".to_vec(), b"v".to_vec()).await.unwrap();
+        txn.lock_keys_shared(vec![b"parent".to_vec()])
+            .await
+            .unwrap();
+        let locks_before = sent_of::<kvrpcpb::PessimisticLockRequest>(&sent).len();
+
+        // TiKV returns no value when a transaction locks its own shared lock again, so
+        // the value is read at a fresh timestamp instead.
+        let value = txn.get_for_share(b"parent".to_vec()).await.unwrap();
+        assert_eq!(value, Some(b"latest".to_vec()));
+        assert_eq!(
+            sent_of::<kvrpcpb::PessimisticLockRequest>(&sent).len(),
+            locks_before
+        );
+        let gets = sent_of::<kvrpcpb::BatchGetRequest>(&sent);
+        assert_eq!(gets.len(), 1);
+        assert_eq!(gets[0].keys, vec![b"parent".to_vec()]);
+        // Read at a fresh timestamp from PD (the mock's is 0), not the start timestamp.
+        assert_ne!(gets[0].version, 10);
+
+        // Locking it again without reading sends nothing.
+        txn.lock_keys_shared(vec![b"parent".to_vec()])
+            .await
+            .unwrap();
+        assert_eq!(
+            sent_of::<kvrpcpb::PessimisticLockRequest>(&sent).len(),
+            locks_before
+        );
+        assert_eq!(sent_of::<kvrpcpb::BatchGetRequest>(&sent).len(), 1);
+
+        // Inserting a shared key is an upgrade, whatever the buffer caches for it.
+        assert!(matches!(
+            txn.insert(b"parent".to_vec(), b"x".to_vec()).await,
+            Err(crate::Error::SharedLockUpgrade)
+        ));
+        txn.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_locks_need_a_held_primary() {
+        let (pd_client, _sent) = recording_pd_client();
+        let mut txn = Transaction::new(
+            Timestamp::from_version(10),
+            pd_client,
+            TransactionOptions::new_pessimistic().heartbeat_option(HeartbeatOption::NoHeartbeat),
+            Keyspace::Disable,
+        );
+        txn.lock_keys(vec![b"primary".to_vec()]).await.unwrap();
+        // As after a failed re-lock rolled the primary back: `primary_key` stays set.
+        txn.buffer.unlock(&crate::Key::from(b"primary".to_vec()));
+        assert!(txn.buffer.get_primary_key().is_some());
+        assert!(matches!(
+            txn.lock_keys_shared(vec![b"parent".to_vec()]).await,
+            Err(crate::Error::SharedLockWithoutPrimary)
+        ));
+        txn.rollback().await.unwrap();
     }
 
     #[tokio::test]

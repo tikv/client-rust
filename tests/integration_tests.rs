@@ -1191,6 +1191,8 @@ async fn txn_shared_lock() -> Result<()> {
     t2.put("child2".to_owned(), "2".to_owned()).await?;
     assert_eq!(t1.get_for_share(parent.clone()).await?, Some(value.clone()));
     assert_eq!(t2.get_for_share(parent.clone()).await?, Some(value.clone()));
+    // Reading a key held in shared mode already still returns its value.
+    assert_eq!(t1.get_for_share(parent.clone()).await?, Some(value.clone()));
 
     // An exclusive lock conflicts with them.
     let mut t3 = client.begin_pessimistic().await?;
