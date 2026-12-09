@@ -1408,27 +1408,37 @@ where
                 return Ok(result);
             }
 
-            // Iterate to next batch of inner.
-            match scan_lock_resp.has_next_batch() {
-                Some(range) if region.contains(range.0.as_ref()) => {
-                    debug!("CleanupLocks::execute, next range:{:?}", range);
-                    inner.next_batch(range);
-                }
-                _ => has_more_batch = false,
-            }
-
-            let mut locks = scan_lock_resp.take_locks();
-            if locks.is_empty() {
+            let locks = scan_lock_resp.take_locks();
+            let Some(last) = locks.last() else {
                 break;
-            }
+            };
+            let last_key = last.key.clone();
+            let last_is_shared = crate::transaction::is_shared_lock_wrapper(last);
+            // BEFORE any filter: a shared-lock wrapper's fields (including
+            // `use_async_commit`) must not be read, so replace each wrapper by the
+            // locks of its holders; see `expand_shared_locks`.
+            let mut locks = crate::transaction::expand_shared_locks(locks)?;
+
+            // TiKV counts the scan limit in shared-lock holders, not in wrappers, and
+            // may return only some holders of the last key. So count the expanded
+            // locks, and when the last key is a shared lock, scan the next batch from
+            // that key again, as client-go does. Shared locks never use async commit,
+            // so an async-commit-only cleanup leaves them and moves past the key.
             if locks.len() < self.options.batch_size as usize {
                 has_more_batch = false;
+            } else {
+                let mut next_start = last_key;
+                if !last_is_shared || self.options.async_commit_only {
+                    next_start.push(0);
+                }
+                if region.contains(next_start.as_ref()) {
+                    debug!("CleanupLocks::execute, next start key:{:?}", next_start);
+                    inner.next_batch((next_start, vec![]));
+                } else {
+                    has_more_batch = false;
+                }
             }
 
-            // BEFORE any filter: a shared-lock wrapper's fields (including
-            // `use_async_commit`) must not be read — filtering on them would silently
-            // drop the real member locks. Refuse instead; see `reject_shared_locks`.
-            crate::transaction::reject_shared_locks(&locks)?;
             if self.options.async_commit_only {
                 locks = locks
                     .into_iter()

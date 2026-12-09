@@ -1170,6 +1170,64 @@ async fn txn_get_for_update() -> Result<()> {
 
 #[tokio::test]
 #[serial]
+async fn txn_shared_lock() -> Result<()> {
+    init().await?;
+    let client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+    let parent = "parent".to_owned();
+    let value = b"parent value".to_vec();
+
+    let mut t0 = client.begin_pessimistic().await?;
+    t0.put(parent.clone(), value.clone()).await?;
+    t0.commit().await?;
+
+    // Two transactions hold the parent in shared mode at once; a shared lock cannot be
+    // the primary lock, so each writes its own key first.
+    let mut t1 = client.begin_pessimistic().await?;
+    let mut t2 = client.begin_pessimistic().await?;
+    assert!(t1.get_for_share(parent.clone()).await.is_err());
+    t1.put("child1".to_owned(), "1".to_owned()).await?;
+    t2.put("child2".to_owned(), "2".to_owned()).await?;
+    assert_eq!(t1.get_for_share(parent.clone()).await?, Some(value.clone()));
+    assert_eq!(t2.get_for_share(parent.clone()).await?, Some(value.clone()));
+    // Reading a key held in shared mode already still returns its value.
+    assert_eq!(t1.get_for_share(parent.clone()).await?, Some(value.clone()));
+
+    // An exclusive lock conflicts with them.
+    let mut t3 = client.begin_pessimistic().await?;
+    assert!(t3.delete(parent.clone()).await.is_err());
+    t3.rollback().await?;
+
+    // Holding the key in shared mode does not allow writing it.
+    assert!(t1.put(parent.clone(), "x".to_owned()).await.is_err());
+
+    t1.commit().await?;
+    t2.commit().await?;
+
+    // Once both are committed, the key can be locked exclusively and written.
+    let mut t4 = client.begin_pessimistic().await?;
+    t4.delete(parent.clone()).await?;
+    t4.commit().await?;
+
+    let mut snapshot = client.snapshot(
+        client.current_timestamp().await?,
+        TransactionOptions::default(),
+    );
+    assert_eq!(
+        snapshot.get("child1".to_owned()).await?,
+        Some(b"1".to_vec())
+    );
+    assert_eq!(
+        snapshot.get("child2".to_owned()).await?,
+        Some(b"2".to_vec())
+    );
+    assert_eq!(snapshot.get(parent).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
 async fn txn_pessimistic_heartbeat() -> Result<()> {
     init().await?;
 

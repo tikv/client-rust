@@ -163,6 +163,31 @@ pub fn new_pessimistic_lock_request(
     )
 }
 
+/// Like [`new_pessimistic_lock_request`], but acquires the locks in shared
+/// mode (`Op::SharedPessimisticLock`): several transactions can hold a shared
+/// lock on the same key, while an exclusive lock or a write waits for them.
+pub fn new_shared_pessimistic_lock_request(
+    locks: impl Iterator<Item = impl PessimisticLock>,
+    primary_lock: Key,
+    start_version: Timestamp,
+    lock_ttl: u64,
+    for_update_ts: Timestamp,
+    need_value: bool,
+) -> kvrpcpb::PessimisticLockRequest {
+    let mut req = new_pessimistic_lock_request(
+        locks,
+        primary_lock,
+        start_version,
+        lock_ttl,
+        for_update_ts,
+        need_value,
+    );
+    for mutation in &mut req.mutations {
+        mutation.op = kvrpcpb::Op::SharedPessimisticLock.into();
+    }
+    req
+}
+
 pub fn new_scan_lock_request(
     range: BoundRange,
     safepoint: &Timestamp,
