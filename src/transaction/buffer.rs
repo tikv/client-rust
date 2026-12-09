@@ -4,6 +4,7 @@ use std::collections::btree_map::Entry;
 use std::collections::btree_map::Range;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::future::Future;
 
 use crate::proto::kvrpcpb;
@@ -98,15 +99,24 @@ impl Buffer {
                 .into_iter()
                 .filter_map(|(k, v)| v.unwrap().map(|v| KvPair(k, v)));
 
-            let undetermined_keys = undetermined_keys.into_iter().map(|(k, _)| k);
+            let undetermined_keys: Vec<Key> =
+                undetermined_keys.into_iter().map(|(k, _)| k).collect();
             (cached_results, undetermined_keys)
         };
 
-        let fetched_results = f(Box::new(undetermined_keys)).await?;
+        let fetched_results = f(Box::new(undetermined_keys.clone().into_iter())).await?;
         for kvpair in &fetched_results {
             let key = kvpair.0.clone();
             let value = Some(kvpair.1.clone());
             self.update_cache(key, value);
+        }
+        // A batch get returns only the keys that exist, so a requested key missing from the result is
+        // absent. Cache that too, as `get_or_else` does, so reading it again does not hit TiKV.
+        let fetched_keys: HashSet<&Key> = fetched_results.iter().map(|kvpair| &kvpair.0).collect();
+        for key in undetermined_keys {
+            if !fetched_keys.contains(&key) {
+                self.update_cache(key, None);
+            }
         }
 
         let results = cached_results.chain(fetched_results);
@@ -550,6 +560,43 @@ mod tests {
             r3.unwrap().collect::<Vec<_>>(),
             vec![KvPair(k1, v1), KvPair(k2, v2)]
         );
+    }
+
+    #[test]
+    fn absent_keys_from_batch_get_are_cached() {
+        let k1: Key = b"key1".to_vec().into();
+        let k1_ = k1.clone();
+        let k2: Key = b"key2".to_vec().into();
+        let v1: Value = b"value1".to_vec();
+        let v1_ = v1.clone();
+
+        let mut buffer = Buffer::new(false);
+        let r1 = block_on(
+            buffer.batch_get_or_else(vec![k1.clone(), k2.clone()].into_iter(), move |_| {
+                ready(Ok(vec![(k1_, v1_).into()]))
+            }),
+        );
+        assert_eq!(
+            r1.unwrap().collect::<Vec<_>>(),
+            vec![KvPair(k1.clone(), v1.clone())]
+        );
+
+        // The absent key is answered from the buffer, by get and batch get alike.
+        let r2 = block_on(buffer.get_or_else(k2.clone(), move |_| ready(Err(internal_err!("")))));
+        assert_eq!(r2.unwrap(), None);
+        let r3 = block_on(buffer.batch_get_or_else(
+            vec![k1.clone(), k2.clone()].into_iter(),
+            move |keys| {
+                assert_eq!(keys.count(), 0);
+                ready(Ok(vec![]))
+            },
+        ));
+        assert_eq!(r3.unwrap().collect::<Vec<_>>(), vec![KvPair(k1, v1)]);
+
+        // A later write still takes precedence over the cached absence.
+        buffer.put(k2.clone(), b"value2".to_vec());
+        let r4 = block_on(buffer.get_or_else(k2, move |_| ready(Err(internal_err!("")))));
+        assert_eq!(r4.unwrap(), Some(b"value2".to_vec()));
     }
 
     #[test]
