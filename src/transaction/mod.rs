@@ -30,6 +30,7 @@ mod lock;
 pub mod lowering;
 mod requests;
 pub(crate) use lock::expand_shared_locks;
+pub(crate) use lock::is_shared_lock_wrapper;
 pub use lock::LockResolver;
 pub use lock::ResolveLocksContext;
 pub use lock::ResolveLocksOptions;

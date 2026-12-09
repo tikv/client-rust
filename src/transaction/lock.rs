@@ -51,7 +51,7 @@ pub(crate) fn is_pessimistic_lock_type(lock_type: i32) -> bool {
         || lock_type == kvrpcpb::Op::SharedPessimisticLock as i32
 }
 
-fn is_shared_lock_wrapper(l: &kvrpcpb::LockInfo) -> bool {
+pub(crate) fn is_shared_lock_wrapper(l: &kvrpcpb::LockInfo) -> bool {
     !l.shared_lock_infos.is_empty() || l.lock_type == kvrpcpb::Op::SharedLock as i32
 }
 
@@ -908,6 +908,89 @@ mod tests {
             use_async_commit: false,
             ..Default::default()
         }
+    }
+
+    /// TiKV counts the ScanLock limit in shared-lock holders and can return only some
+    /// holders of the last key. `CleanupLocks` must count the expanded locks and scan
+    /// the next batch from that key again, or it stops early and leaves locks behind.
+    #[tokio::test]
+    #[serial]
+    async fn cleanup_locks_counts_shared_lock_holders_and_rescans_the_last_key() {
+        use crate::request::Plan;
+
+        let _scenario = FailScenario::setup();
+        // Resolve nothing: this test is about which batches are scanned.
+        fail::cfg("before-cleanup-locks", "return").unwrap();
+
+        let holder = |key: u8, version: u64| kvrpcpb::LockInfo {
+            key: vec![key],
+            primary_lock: vec![0],
+            lock_version: version,
+            lock_type: kvrpcpb::Op::SharedPessimisticLock as i32,
+            ..Default::default()
+        };
+        let wrapper = |key: u8, holders: Vec<kvrpcpb::LockInfo>| kvrpcpb::LockInfo {
+            key: vec![key],
+            lock_type: kvrpcpb::Op::SharedLock as i32,
+            shared_lock_infos: holders,
+            ..Default::default()
+        };
+        let plain = kvrpcpb::LockInfo {
+            key: vec![2],
+            primary_lock: vec![0],
+            lock_version: 5,
+            ..Default::default()
+        };
+
+        let starts = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let starts_cloned = starts.clone();
+        let client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let req = req
+                    .downcast_ref::<kvrpcpb::ScanLockRequest>()
+                    .expect("only ScanLock is sent");
+                starts_cloned.lock().unwrap().push(req.start_key.clone());
+                assert_eq!(req.limit, 3);
+                // Key 3 has three holders; the first scan returns two of them, filling
+                // the limit of 3 with the plain lock on key 2.
+                let locks = if req.start_key == vec![1] {
+                    vec![plain.clone(), wrapper(3, vec![holder(3, 6), holder(3, 7)])]
+                } else if req.start_key == vec![3] {
+                    vec![wrapper(3, vec![holder(3, 8)])]
+                } else {
+                    vec![]
+                };
+                Ok(Box::new(kvrpcpb::ScanLockResponse {
+                    locks,
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+
+        let options = ResolveLocksOptions {
+            async_commit_only: false,
+            batch_size: 3,
+        };
+        let req = crate::transaction::lowering::new_scan_lock_request(
+            (vec![1u8]..vec![5u8]).into(),
+            &crate::timestamp::TimestampExt::from_version(100),
+            options.batch_size,
+        );
+        let plan = crate::request::PlanBuilder::new(client, Keyspace::Disable, req)
+            .cleanup_locks(
+                ResolveLocksContext::default(),
+                options,
+                Backoff::no_backoff(),
+                Keyspace::Disable,
+            )
+            .retry_multi_region(Backoff::no_backoff())
+            .extract_error()
+            .merge(crate::request::Collect)
+            .plan();
+        let result = plan.execute().await.unwrap();
+
+        assert_eq!(*starts.lock().unwrap(), vec![vec![1], vec![3]]);
+        assert_eq!(result.resolved_locks, 4);
     }
 
     #[test]
