@@ -237,8 +237,8 @@ impl EncodeKeyspace for Vec<crate::proto::kvrpcpb::LockInfo> {
             // its region lookup would then use an empty physical key.
             //
             // Shared-lock wrappers do not need the unset-field guard here: resolution
-            // refuses them (`reject_shared_locks`) before anything acts on the encoded
-            // result.
+            // replaces them by their members (`expand_shared_locks`) before anything
+            // reads the wrapper's own encoded fields.
             take_mut::take(&mut lock.key, |key| {
                 Key::from(key).encode_keyspace(keyspace, key_mode).into()
             });

@@ -4,6 +4,7 @@ use std::collections::btree_map::Entry;
 use std::collections::btree_map::Range;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::future::Future;
 
 use crate::proto::kvrpcpb;
@@ -19,6 +20,9 @@ use super::transaction::Mutation;
 pub struct Buffer {
     primary_key: Option<Key>,
     entry_map: BTreeMap<Key, BufferEntry>,
+    /// Keys whose pessimistic lock is held in shared mode. They are always
+    /// `Locked` in `entry_map` and are never the primary key.
+    shared: HashSet<Key>,
     is_pessimistic: bool,
 }
 
@@ -27,6 +31,7 @@ impl Buffer {
         Buffer {
             primary_key: None,
             entry_map: BTreeMap::new(),
+            shared: HashSet::new(),
             is_pessimistic,
         }
     }
@@ -211,8 +216,45 @@ impl Buffer {
         }
     }
 
+    /// Record that the given key is locked in shared mode. Unlike
+    /// [`Buffer::lock`], this never makes the key the primary key: TiKV does
+    /// not allow a shared lock to be the primary lock of a transaction.
+    pub fn lock_shared(&mut self, key: Key) {
+        let value = self
+            .entry_map
+            .entry(key.clone())
+            .or_insert(BufferEntry::Locked(None));
+        match value {
+            BufferEntry::Cached(v) => *value = BufferEntry::Locked(Some(v.take())),
+            BufferEntry::Locked(_) => {}
+            // Written keys are locked exclusively already.
+            _ => return,
+        }
+        self.shared.insert(key);
+    }
+
+    /// Whether the key is locked in shared mode.
+    pub fn is_locked_shared(&self, key: &Key) -> bool {
+        self.shared.contains(key)
+    }
+
+    /// Whether the key is locked exclusively: locked, but not in shared mode,
+    /// or written.
+    pub fn is_locked_exclusive(&self, key: &Key) -> bool {
+        match self.entry_map.get(key) {
+            None | Some(BufferEntry::Cached(_)) => false,
+            Some(_) => !self.shared.contains(key),
+        }
+    }
+
+    /// Whether any key is locked in shared mode.
+    pub fn has_shared_locks(&self) -> bool {
+        !self.shared.is_empty()
+    }
+
     /// Unlock the given key if locked.
     pub fn unlock(&mut self, key: &Key) {
+        self.shared.remove(key);
         if let Some(value) = self.entry_map.get_mut(key) {
             if let BufferEntry::Locked(v) = value {
                 if let Some(v) = v {
@@ -277,7 +319,13 @@ impl Buffer {
     pub fn to_proto_mutations(&self) -> Vec<kvrpcpb::Mutation> {
         self.entry_map
             .iter()
-            .filter_map(|(key, mutation)| mutation.to_proto_with_key(key))
+            .filter_map(|(key, mutation)| {
+                let mut pb = mutation.to_proto_with_key(key)?;
+                if self.shared.contains(key) && matches!(mutation, BufferEntry::Locked(_)) {
+                    pb.op = kvrpcpb::Op::SharedLock.into();
+                }
+                Some(pb)
+            })
             .collect()
     }
 
@@ -326,6 +374,8 @@ impl Buffer {
         if !matches!(entry, BufferEntry::Cached(_) | BufferEntry::CheckNotExist) {
             self.primary_key.get_or_insert_with(|| key.clone());
         }
+        // A written key is no longer only locked in shared mode.
+        self.shared.remove(&key);
         self.entry_map.insert(key, entry);
     }
 }
